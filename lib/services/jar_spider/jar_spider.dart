@@ -18,6 +18,7 @@ import '../../core/net/url_utils.dart';
 import '../../core/utils/file_url.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../bundled_runtime.dart';
 import '../drive/baidu_native.dart';
 import '../drive/drive_ext.dart';
 import '../drive/quark_native.dart';
@@ -32,6 +33,7 @@ import '../search_round.dart';
 import 'bili_dash_fallback.dart';
 import 'dex_big_string.dart';
 import 'hyms_native.dart';
+import 'serve_pool_key.dart';
 import 'spider_env.dart';
 import 'spider_failure.dart';
 import 'spider_host.dart';
@@ -475,6 +477,69 @@ class JarSpiderService {
   // ---------------------------------------------------------------------------
   // 调用接口（与 JS / PY 蜘蛛同构）
   // ---------------------------------------------------------------------------
+  final _alistLogins = <String, Future<String>>{};
+  final _alistReady = <String, (String, String, String)>{};
+  static const _alistExpired = 'AList登录已失效，请返回AList首页重试';
+
+  bool supportsAListLogin(SourceBean site) =>
+      Platform.isWindows &&
+      site.isJarSpider &&
+      _className(site) == 'com.github.catvod.spider.AListSh';
+
+  bool _usesAListLoginPool(SourceBean site) =>
+      supportsAListLogin(site) && alistLoginOrigin(site.ext) != null;
+
+  /// Returns false only for a cancelled prompt. Unsupported sources keep loading.
+  Future<bool> prepareAListLogin(
+    SourceBean site,
+    Future<Map<String, String>?> Function(String origin) prompt,
+  ) async {
+    if (!supportsAListLogin(site)) return true;
+    final origin = alistLoginOrigin(site.ext);
+    if (origin == null) return true;
+    final identity = (site.api, _jarUrlOf(site), site.ext);
+    if (_alistReady[site.key] == identity) return true;
+    final pending = _alistLogins[origin];
+    if (pending != null) return await pending != 'cancelled';
+    final login = _invoke(
+      site,
+      'alistLogin',
+      const [],
+      alistPrompt: (server) async {
+        final uri = Uri.tryParse(server);
+        if (uri == null ||
+            (uri.scheme != 'http' && uri.scheme != 'https') ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            uri.origin != origin) {
+          throw SourceException('AList 登录服务器与订阅配置不一致');
+        }
+        return prompt(origin);
+      },
+    );
+    _alistLogins[origin] = login;
+    try {
+      final status = await login;
+      if (status == 'ready') _alistReady[site.key] = identity;
+      return status != 'cancelled';
+    } finally {
+      _alistLogins.remove(origin);
+    }
+  }
+
+  Future<String?> _alistJna() async {
+    final bundled = BundledRuntime.locate('unidbg');
+    if (bundled != null) {
+      final jna = File(p.join(bundled.path, 'jna-5.10.0.jar'));
+      if (await jna.exists() && await jna.length() > 1024) return jna.path;
+    }
+    final jars = await ArmBridgeRuntime.instance.jarPaths();
+    for (final jar in jars) {
+      if (p.basename(jar).startsWith('jna-')) return jar;
+    }
+    return null;
+  }
+
   /// 首页内容。真实请求会先等同源的预热跑完，避免两条冷启动链路抢同一份产物。
   Future<CmsResult> home(SourceBean site) async {
     await _awaitWarmUp(site);
@@ -1009,7 +1074,13 @@ class JarSpiderService {
   JarServeHost? _pickWarmServeHost(String jarKey) {
     JarServeHost? best;
     for (final entry in _servePools.entries) {
-      if (!entry.key.startsWith('$jarKey|')) continue;
+      if (!servePoolKeyMatchesJarProfile(
+        poolKey: entry.key,
+        jarKey: jarKey,
+        alistLoginProfile: false,
+      )) {
+        continue;
+      }
       for (final host in entry.value) {
         if (!host.alive || host.inflight != 0) continue;
         // 多个候选时优先带宿主代理端口的（壳的 /chunk 依赖它）。
@@ -1075,7 +1146,7 @@ class JarSpiderService {
       hostKey = k;
     }
 
-    if (reuseWarm) {
+    if (reuseWarm && !_usesAListLoginPool(site)) {
       // 先试「直接拿池里的空闲 host」：零调用、零等待。
       final raw = await _rawJar(site);
       final jarKey = p.basenameWithoutExtension(raw.path);
@@ -3622,6 +3693,7 @@ class JarSpiderService {
     void Function(JarServeHost host, String key)? serveHostListener,
     String? servePoolSuffix,
     bool forceAowu = false,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     _checkSearchRound();
     if (!await runtime.installed()) {
@@ -3641,6 +3713,8 @@ class JarSpiderService {
     final raw = await _rawJar(site);
     final key = p.basenameWithoutExtension(raw.path);
     final hasSo = await _jarHasSo(raw);
+    final interactiveLogin = method == 'alistLogin';
+    if (interactiveLogin && hasSo) return 'skipped';
     final className = _className(site);
     // 只有本次要调用的壳类确实是嗷呜系，才挂 aowu-shim；wex 的 WoggGuard
     // 不能被同一个聚合 jar 里的 Amns 类带偏。
@@ -3670,7 +3744,26 @@ class JarSpiderService {
     final spiderDir = p.join((await _cacheDir()).path, 'spider');
 
     if (!hasSo) {
-      final classpath = await _baseShims(jvmDir);
+      String? jna;
+      final asm = p.join(jvmDir, 'd2j', 'asm-9.5.jar');
+      if (supportsAListLogin(site) && alistLoginOrigin(site.ext) != null) {
+        try {
+          if (await File(asm).exists()) jna = await _alistJna();
+        } on FileSystemException {
+          AppLog.w('jar', '无法读取 AList 登录依赖，继续普通蜘蛛调用');
+        }
+      }
+      if (interactiveLogin && jna == null) return 'skipped';
+      final classpath = [
+        ...await _baseShims(jvmDir),
+        if (jna != null) ...[asm, jna],
+      ];
+      final alistProps = <String>[];
+      if (jna != null) {
+        final support = await getApplicationSupportDirectory();
+        final credentials = p.join(support.path, 'spider-credentials');
+        alistProps.add('-Dmisatv.spider.credentialsDir=$credentials');
+      }
       // 播放（hold）也必须常驻：普通 jar 的 `playerContent` 同样会回
       // `http://127.0.0.1:9978/proxy?do=bili&…` 这类**宿主代理**地址
       // （哔哩合集 / csp_Bili 就是这样），一次性进程打完结果即退出，地址随即
@@ -3689,7 +3782,7 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout + 120),
             jvmDir: jvmDir,
-            extraProps: await _proxyProps(jar),
+            extraProps: [...alistProps, ...await _proxyProps(jar)],
           );
         } on SourceException catch (e) {
           await _releasePlayHost();
@@ -3700,10 +3793,14 @@ class JarSpiderService {
                 'method=$method: ${shorten(e.message, 160)}',
           );
         }
-      } else {
+      } else if (!interactiveLogin) {
         try {
           return await _runServe(
-            key: servePoolSuffix == null ? key : '$key$servePoolSuffix',
+            key: servePoolKeyForJar(
+              jarKey: key,
+              alistLoginProfile: jna != null,
+              suffix: servePoolSuffix,
+            ),
             java: java,
             classpath: classpath,
             jar: jar,
@@ -3714,6 +3811,7 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout + 30),
             proxy: false,
+            extraProps: alistProps,
             serveHostListener: serveHostListener,
           );
         } on ServeHostException {
@@ -3729,8 +3827,12 @@ class JarSpiderService {
         ext: ext,
         args: args,
         heap: '256m',
-        timeout: Duration(seconds: site.timeout + 30),
+        timeout: interactiveLogin
+            ? const Duration(minutes: 3)
+            : Duration(seconds: site.timeout + 30),
         jvmDir: jvmDir,
+        extraProps: alistProps,
+        alistPrompt: alistPrompt,
       );
     }
 
@@ -4213,6 +4315,9 @@ class JarSpiderService {
         servePoolSuffix: servePoolSuffix,
       );
     } on SourceException catch (e) {
+      if (supportsAListLogin(site) && e.message.contains(_alistExpired)) {
+        _alistReady.remove(site.key);
+      }
       if (!_looksLikeAowuError(e.message)) rethrow;
       final className = _className(site);
       if (_jarHasAowu(className)) rethrow;
@@ -4678,6 +4783,7 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     _checkSearchRound();
     await _acquireOneShotSlot();
@@ -4695,6 +4801,7 @@ class JarSpiderService {
         timeout: _effectiveTimeout(timeout),
         jvmDir: jvmDir,
         extraProps: extraProps,
+        alistPrompt: alistPrompt,
       );
     } finally {
       _releaseOneShotSlot();
@@ -4713,6 +4820,7 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     final argv = <String>[
       '-noverify',
@@ -4742,7 +4850,12 @@ class JarSpiderService {
       ...ProxyRuntime.instance.jvmProps,
       '-cp',
       classpath.join(';'),
-      'SpiderRunner',
+      if (extraProps.any(
+        (prop) => prop.startsWith('-Dmisatv.spider.credentialsDir='),
+      ))
+        'SpiderHost'
+      else
+        'SpiderRunner',
       jar,
       className,
       method,
@@ -4751,13 +4864,23 @@ class JarSpiderService {
     ];
     argv.insert(0, await _jvmErrorFile());
     try {
-      final result = await _runProcess(java, argv, timeout: timeout);
+      final result = await _runProcess(
+        java,
+        argv,
+        timeout: timeout,
+        alistPrompt: alistPrompt,
+      );
       final stdoutText = result.stdout.trim();
       if (result.timedOut) {
         AppLog.e('jar', '一次性进程超时 class=$className method=$method');
         throw SourceException('JAR 蜘蛛执行超时（$method）');
       }
       if (result.exitCode != 0) {
+        // Source-only PRs still bundle the upstream host without the login bridge.
+        if (method == 'alistLogin' &&
+            result.stderr.contains('unknown method: alistLogin')) {
+          return 'skipped';
+        }
         if (_jvmCrashed(result.stderr)) {
           AppLog.e(
             'jar',
@@ -4816,9 +4939,28 @@ class JarSpiderService {
     String exe,
     List<String> args, {
     required Duration timeout,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     final proc = await Process.start(exe, args);
-    final outFuture = proc.stdout.transform(utf8.decoder).join();
+    final stdout = proc.stdout.transform(utf8.decoder);
+    (Object, StackTrace)? promptError;
+    const promptPrefix = '[AListLogin] ';
+    final outFuture = alistPrompt == null
+        ? stdout.join()
+        : stdout.transform(const LineSplitter()).asyncMap((line) async {
+            if (!line.startsWith(promptPrefix)) return '$line\n';
+            try {
+              final credentials = await alistPrompt(
+                line.substring(promptPrefix.length),
+              );
+              proc.stdin.writeln(jsonEncode(credentials));
+              await proc.stdin.flush();
+            } catch (error, stack) {
+              promptError = (error, stack);
+              proc.kill();
+            }
+            return '';
+          }).join();
     final errFuture = proc.stderr.transform(utf8.decoder).join();
     // d2j / dex 修复 / 一次性 SpiderRunner 都属于内部运行时：应用崩溃时
     // 跟着 Job Object 一起结束，避免残留 java.exe 锁住缓存目录。
@@ -4841,6 +4983,8 @@ class JarSpiderService {
     try {
       err = await errFuture.timeout(const Duration(seconds: 10));
     } catch (_) {}
+    final failure = promptError;
+    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
     return _ProcResult(
       exitCode: exitCode,
       stdout: out,
